@@ -509,23 +509,39 @@ async fn proxy_sse(
                 .map(|v| v.to_str().unwrap_or("text/event-stream").to_string())
                 .unwrap_or_else(|| "text/event-stream".to_string());
 
-            // Rewrite session URLs in the SSE stream so the client POSTs to our proxy
+            // Rewrite session URLs in the SSE stream so the client POSTs to our proxy.
+            //
+            // Line-buffered rewrite: chunk boundaries can split an SSE line in the
+            // middle, and a naive per-chunk replace would then miss the endpoint
+            // event's `data: /message?sessionId=...` line — the client would POST
+            // to an unmapped path (404) and the upstream session would die with no
+            // trace in proxy_message logs. Rewriting complete lines only, holding
+            // any partial line until the next chunk, makes the rewrite
+            // boundary-proof. SSE events are line-oriented, so this adds no latency
+            // beyond event framing.
             let prefix = crate_spec_clone.clone();
             let body = resp.bytes_stream();
             use futures::StreamExt;
+            let mut line_buf: Vec<u8> = Vec::new();
             let stream = body.map(move |chunk| {
                 match chunk {
                     Ok(b) => {
-                        let text = String::from_utf8_lossy(&b).to_string();
-                        // Rewrite /message?sessionId= to /mcp/{crate}/message?sessionId=
-                        let rewritten = text.replace(
-                            "/message?sessionId=",
-                            &format!("/mcp/{}/message?sessionId=", prefix),
-                        ).replace(
-                            "/message?session_id=",
-                            &format!("/mcp/{}/message?session_id=", prefix),
-                        );
-                        Ok::<_, std::io::Error>(axum::body::Bytes::from(rewritten))
+                        line_buf.extend_from_slice(&b);
+                        let mut out: Vec<u8> = Vec::with_capacity(line_buf.len());
+                        while let Some(pos) = line_buf.iter().position(|&c| c == b'\n') {
+                            let line: Vec<u8> = line_buf.drain(..=pos).collect();
+                            let text = String::from_utf8_lossy(&line);
+                            // Rewrite /message?sessionId= to /mcp/{crate}/message?sessionId=
+                            let rewritten = text.replace(
+                                "/message?sessionId=",
+                                &format!("/mcp/{}/message?sessionId=", prefix),
+                            ).replace(
+                                "/message?session_id=",
+                                &format!("/mcp/{}/message?session_id=", prefix),
+                            );
+                            out.extend_from_slice(rewritten.as_bytes());
+                        }
+                        Ok::<_, std::io::Error>(axum::body::Bytes::from(out))
                     }
                     Err(e) => Err(std::io::Error::new(std::io::ErrorKind::Other, e)),
                 }
@@ -553,6 +569,25 @@ async fn proxy_sse(
         )
             .into_response(),
     }
+}
+
+/// Body of the `notifications/initialized` notification injected by the proxy
+/// after every `initialize` (see the handshake shim in `proxy_message`).
+const INITIALIZED_NOTIFICATION: &str =
+    r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+
+/// True iff `body` is a JSON-RPC `initialize` request (not a notification or
+/// any other method). Parsed, not substring-matched, so params containing the
+/// word "initialize" cannot false-positive.
+fn is_initialize_request(body: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| {
+            v.get("method")
+                .and_then(|m| m.as_str())
+                .map(|m| m == "initialize")
+        })
+        .unwrap_or(false)
 }
 
 async fn proxy_message(
@@ -583,6 +618,8 @@ async fn proxy_message(
     eprintln!("[proxy_message] session_id={}, target_url={}", session_id, target_url);
     eprintln!("[proxy_message] body len={}, body preview={}", body.len(), &body[..body.len().min(100)]);
 
+    let is_initialize = is_initialize_request(&body);
+
     let client = reqwest::Client::new();
     match client
         .post(&target_url)
@@ -594,6 +631,40 @@ async fn proxy_message(
         Ok(resp) => {
             let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
             let body_text = resp.text().await.unwrap_or_default();
+
+            // Handshake shim: rmcp 0.1.5's SSE server service enforces a strict
+            // handshake — the first two messages on the transport MUST be
+            // `initialize` followed by `notifications/initialized`; anything
+            // else (including a client request arriving before the initialized
+            // notification) terminates the service task and closes the SSE
+            // stream, killing that upstream session for the lifetime of the
+            // gateway session. Clients multiplexing through a gateway pipeline
+            // their first request alongside the initialized notification and
+            // can overtake it. Inject the notification ourselves immediately
+            // after `initialize` is accepted — awaited before we acknowledge —
+            // so the handshake completes regardless of client behavior. Any
+            // initialized notification arriving after the handshake is
+            // harmless: serve_inner only logs notification-handling errors.
+            if status.is_success() && is_initialize {
+                match client
+                    .post(&target_url)
+                    .header("content-type", "application/json")
+                    .body(INITIALIZED_NOTIFICATION)
+                    .send()
+                    .await
+                {
+                    Ok(inj) => eprintln!(
+                        "[proxy_message] injected notifications/initialized for session {} (status {})",
+                        session_id,
+                        inj.status().as_u16()
+                    ),
+                    Err(e) => eprintln!(
+                        "[proxy_message] WARNING: failed to inject notifications/initialized for session {}: {}",
+                        session_id, e
+                    ),
+                }
+            }
+
             Response::builder()
                 .status(status)
                 .header("content-type", "application/json")
